@@ -10,6 +10,7 @@ import {
   ERC20_ABI,
   ETH_TRANSFER_GAS_LIMIT,
   normalizePrivateKey,
+  parsePrefillFromHash,
   POSITIONS_MANAGER_ABI,
   POSITIONS_MANAGER_ETH,
   REPAY_FOR_GAS_LIMIT,
@@ -61,6 +62,16 @@ describe('ft-lend-rescue core logic', () => {
         '0xabcdefABCDEFabcdefabcdefabcdefabcdefabcd',
       ),
     ).toThrow();
+  });
+
+  it('parses and checksums validated prefill addresses from URL fragment', () => {
+    const parsed = parsePrefillFromHash(
+      `#compromised=${COMPROMISED.toLowerCase()}&recipient=Oxabcdefabcdefabcdefabcdefabcdefabcdefabcd&sponsor=${SPONSOR}`,
+    );
+    expect(parsed.compromised).toBe(COMPROMISED);
+    expect(parsed.recipient).toBe('0xABcdEFABcdEFabcdEfAbCdefabcdeFABcDEFabCD');
+    // Invalid values are silently ignored
+    expect(parsePrefillFromHash('#compromised=notanaddress&recipient=0x123')).toEqual({});
   });
 
   it('builds exact ordered rescue transactions (approve -> repayFor(maxUint256) -> gas -> withdraw(exactAvail, recipient))', () => {

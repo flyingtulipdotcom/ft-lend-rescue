@@ -6,6 +6,7 @@ import {
   DEFAULT_RPC_URL,
   inspectPosition,
   normalizePrivateKey,
+  parsePrefillFromHash,
   sendBundleToBuilder,
   signRescueBundle,
   simulateRescueBundle,
@@ -39,6 +40,16 @@ const logEl = $<HTMLPreElement>('log');
 
 let currentSnapshot: PositionSnapshot | null = null;
 let stopRequested = false;
+
+// Apply validated prefill from URL fragment (never sent to server) and strip fragment from address bar.
+if (window.location.hash) {
+  const prefill = parsePrefillFromHash(window.location.hash);
+  if (prefill.compromised) compromisedEl.value = prefill.compromised;
+  if (prefill.recipient) recipientEl.value = prefill.recipient;
+  if (prefill.compromised || prefill.recipient) {
+    window.history.replaceState(null, '', window.location.pathname + window.location.search);
+  }
+}
 
 function appendLog(line: string) {
   logEl.classList.remove('hidden');

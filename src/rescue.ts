@@ -148,6 +148,27 @@ export function normalizeAddressInput(raw: string): string {
   return cleaned;
 }
 
+export function parsePrefillFromHash(hash: string): {
+  compromised?: Address;
+  recipient?: Address;
+} {
+  const raw = hash.startsWith('#') ? hash.slice(1) : hash;
+  if (!raw) return {};
+  const params = new URLSearchParams(raw);
+  const out: { compromised?: Address; recipient?: Address } = {};
+  const cRaw = params.get('compromised');
+  if (cRaw) {
+    const c = normalizeAddressInput(cRaw);
+    if (isAddress(c)) out.compromised = getAddress(c);
+  }
+  const rRaw = params.get('recipient');
+  if (rRaw) {
+    const r = normalizeAddressInput(rRaw);
+    if (isAddress(r)) out.recipient = getAddress(r);
+  }
+  return out;
+}
+
 export function validateRescueAddresses(
   compromisedRaw: string,
   sponsorRaw: string,
