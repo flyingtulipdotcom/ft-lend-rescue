@@ -11,32 +11,34 @@
       <header class="header">
         <h1>Flying Tulip Lending Recovery</h1>
         <p class="subtitle">
-          Pay off a loan from a new safe wallet and move all remaining collateral straight to your new wallet in one protected step.
+          Pay off a loan from a separate sponsor account and move all remaining collateral straight to your new safe wallet in one protected step.
         </p>
       </header>
 
       <section class="banner">
         <strong>100% local in your browser:</strong>
-        Everything runs only on your device. No keys or phrases are ever sent to any server, saved, or logged. Never share your private key or recovery phrase with anyone in Discord or Telegram.
+        Everything runs only on your device. Your <strong>new safe receiving wallet's</strong> private key is <strong>never</strong> asked for anywhere on this page. Never share any private key or recovery phrase in Discord or Telegram.
       </section>
 
       <section class="card" id="step-1">
         <h2>Step 1 — Check Your Position</h2>
-        <p class="hint">Enter only public wallet addresses (starting with <code>0x</code>) to inspect your loan and collateral.</p>
+        <p class="hint">
+          Enter three separate public wallet addresses (starting with <code>0x</code>). Create a separate throwaway sponsor account in your wallet app (so it is backed up by your wallet app) and fund it only with the loan repayment + small gas ETH.
+        </p>
         <div class="field">
-          <label for="compromised">Old (compromised) wallet address</label>
+          <label for="compromised">1. Old (compromised) wallet address</label>
           <input id="compromised" type="text" placeholder="0x..." autocomplete="off" spellcheck="false" />
         </div>
         <div class="field">
-          <label for="sponsor">New safe wallet address (pays the loan &amp; receives your funds)</label>
+          <label for="sponsor">2. Separate sponsor wallet address (created in your wallet app; pays the loan &amp; gas)</label>
           <input id="sponsor" type="text" placeholder="0x..." autocomplete="off" spellcheck="false" />
+        </div>
+        <div class="field">
+          <label for="recipient">3. New safe receiving wallet address (receives all recovered funds — private key is never needed)</label>
+          <input id="recipient" type="text" placeholder="0x..." autocomplete="off" spellcheck="false" />
         </div>
         <details class="advanced">
           <summary>Advanced options (optional)</summary>
-          <div class="field">
-            <label for="recipient">Separate recipient address (leave blank to send to the new wallet above)</label>
-            <input id="recipient" type="text" placeholder="0x... (optional)" autocomplete="off" spellcheck="false" />
-          </div>
           <div class="field">
             <label for="rpcUrl">Ethereum RPC URL</label>
             <input id="rpcUrl" type="text" value="https://ethereum-rpc.publicnode.com" autocomplete="off" spellcheck="false" />
@@ -55,27 +57,28 @@
       </section>
 
       <section class="card hidden" id="step-2">
-        <h2>Step 2 — Review Plan &amp; Balances</h2>
+        <h2>Step 2 — Review Plan &amp; Sponsor Balances</h2>
         <div id="summary"></div>
         <div id="txPlan"></div>
       </section>
 
       <section class="card hidden" id="step-3">
-        <h2>Step 3 — Sign Locally &amp; Move Funds Safely</h2>
+        <h2>Step 3 — Sign Locally &amp; Move Funds to New Safe Wallet</h2>
         <p class="hint">
-          Your browser signs both steps locally in memory and sends them together in one protected block so the old wallet never holds leftover funds or ETH.
+          Your browser signs both steps locally in memory and sends them together in one protected block straight to your new safe receiving wallet. <strong>Do not enter your new safe receiving wallet's private key here.</strong>
         </p>
         <div class="field">
-          <label for="sponsorKey">New safe wallet private key (stays in your browser memory only)</label>
+          <label for="sponsorKey">Separate sponsor wallet private key (stays in browser memory only)</label>
           <input id="sponsorKey" type="password" placeholder="0x..." autocomplete="off" spellcheck="false" />
         </div>
         <div class="field">
-          <label for="compromisedKey">Old wallet private key (stays in your browser memory only)</label>
+          <label for="compromisedKey">Old (compromised) wallet private key (stays in browser memory only)</label>
           <input id="compromisedKey" type="password" placeholder="0x..." autocomplete="off" spellcheck="false" />
         </div>
         <div class="actions">
-          <button id="runBtn" class="btn primary">Repay Loan &amp; Move Funds to New Wallet</button>
+          <button id="runBtn" class="btn primary">Repay Loan &amp; Move Funds to New Safe Wallet</button>
           <button id="stopBtn" class="btn secondary hidden">Stop</button>
+          <button id="sweepBtn" class="btn secondary" type="button">Return Leftover Sponsor ETH &amp; Tokens to Safe Wallet</button>
         </div>
         <pre id="log" class="log hidden"></pre>
       </section>

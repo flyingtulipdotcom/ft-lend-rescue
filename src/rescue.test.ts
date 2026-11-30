@@ -6,6 +6,7 @@ import {
   computeFullDebt,
   computeGasFundingWei,
   computeRepayBuffer,
+  computeSweepableEth,
   ERC20_ABI,
   ETH_TRANSFER_GAS_LIMIT,
   normalizePrivateKey,
@@ -33,11 +34,13 @@ describe('ft-lend-rescue core logic', () => {
     expect(computeFullDebt(1n, 10n, 3n)).toBe(4n);
   });
 
-  it('rejects compromised address as sponsor or recipient', () => {
+  it('enforces three distinct addresses so the safe receiving wallet is never the sponsor', () => {
     expect(() => validateRescueAddresses(COMPROMISED, COMPROMISED, RECIPIENT)).toThrow();
     expect(() => validateRescueAddresses(COMPROMISED, SPONSOR, COMPROMISED)).toThrow();
-    const ok = validateRescueAddresses(COMPROMISED, SPONSOR, '');
-    expect(ok.recipient).toBe(SPONSOR);
+    expect(() => validateRescueAddresses(COMPROMISED, SPONSOR, SPONSOR)).toThrow();
+    expect(() => validateRescueAddresses(COMPROMISED, SPONSOR, '')).toThrow();
+    const ok = validateRescueAddresses(COMPROMISED, SPONSOR, RECIPIENT);
+    expect(ok.recipient).toBe(RECIPIENT);
   });
 
   it('builds exact ordered rescue transactions (approve -> repayFor(maxUint256) -> gas -> withdraw(exactAvail, recipient))', () => {
@@ -146,5 +149,13 @@ describe('ft-lend-rescue core logic', () => {
     await expect(
       signRescueBundle({ snapshot, sponsorKey: compromisedKey, compromisedKey: sponsorKey }),
     ).rejects.toThrow();
+  });
+
+  it('computes sweepable ETH safely without underflow', () => {
+    // Balance below gas cost -> 0
+    expect(computeSweepableEth(100_000n, 20_000_000_000n, 21_000n)).toBe(0n);
+    // Balance above gas cost -> exact remainder
+    const cost = 21_000n * 20_000_000_000n;
+    expect(computeSweepableEth(cost + 12345n, 20_000_000_000n, 21_000n)).toBe(12345n);
   });
 });

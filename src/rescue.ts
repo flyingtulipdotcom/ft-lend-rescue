@@ -42,7 +42,20 @@ export const ERC20_ABI = parseAbi([
   'function balanceOf(address owner) view returns (uint256)',
   'function allowance(address owner, address spender) view returns (uint256)',
   'function approve(address spender, uint256 amount) returns (bool)',
+  'function transfer(address to, uint256 amount) returns (bool)',
 ]);
+
+export const ERC20_TRANSFER_GAS_LIMIT = 80_000n;
+
+export function computeSweepableEth(
+  ethBalanceWei: bigint,
+  maxFeePerGas: bigint,
+  gasLimit: bigint = ETH_TRANSFER_GAS_LIMIT,
+): bigint {
+  const cost = gasLimit * maxFeePerGas;
+  if (ethBalanceWei <= cost) return 0n;
+  return ethBalanceWei - cost;
+}
 
 export interface CollateralItem {
   asset: Address;
@@ -127,18 +140,23 @@ export function validateRescueAddresses(
 ): { compromised: Address; sponsor: Address; recipient: Address } {
   const c = compromisedRaw.trim();
   const s = sponsorRaw.trim();
-  const r = (recipientRaw.trim() || s);
-  if (!isAddress(c)) throw new Error('Old wallet address is not a valid 0x address.');
-  if (!isAddress(s)) throw new Error('New wallet address is not a valid 0x address.');
-  if (!isAddress(r)) throw new Error('Recipient wallet address is not a valid 0x address.');
+  const r = recipientRaw.trim();
+  if (!isAddress(c)) throw new Error('Old (compromised) wallet address is not a valid 0x address.');
+  if (!isAddress(s)) throw new Error('Temporary sponsor wallet address is not a valid 0x address.');
+  if (!isAddress(r)) throw new Error('New safe receiving wallet address is not a valid 0x address.');
   const compromised = getAddress(c);
   const sponsor = getAddress(s);
   const recipient = getAddress(r);
   if (sponsor.toLowerCase() === compromised.toLowerCase()) {
-    throw new Error('New wallet address must be different from the old compromised wallet.');
+    throw new Error('Temporary sponsor wallet must be different from the old compromised wallet.');
   }
   if (recipient.toLowerCase() === compromised.toLowerCase()) {
-    throw new Error('Recipient address must be different from the old compromised wallet.');
+    throw new Error('New safe receiving wallet must be different from the old compromised wallet.');
+  }
+  if (recipient.toLowerCase() === sponsor.toLowerCase()) {
+    throw new Error(
+      'Keep your new safe receiving wallet separate from the temporary sponsor wallet so your safe wallet key is never entered.',
+    );
   }
   return { compromised, sponsor, recipient };
 }
@@ -432,4 +450,93 @@ export async function sendBundleToBuilder(params: {
     };
   }
   return { ok: true, result: json?.result };
+}
+
+export async function sweepSponsorLeftovers(params: {
+  sponsorKey: Hex;
+  recipient: Address;
+  tokenAssets: Address[];
+  rpcUrl?: string;
+  priorityFeeGwei?: number;
+  onLog?: (msg: string) => void;
+}): Promise<{ txHashes: Hex[] }> {
+  const log = params.onLog ?? (() => {});
+  const account = privateKeyToAccount(params.sponsorKey);
+  const client = createPublicClient({
+    chain: mainnet,
+    transport: http(params.rpcUrl || DEFAULT_RPC_URL),
+  });
+
+  const txHashes: Hex[] = [];
+  const block = await client.getBlock({ blockTag: 'latest' });
+  const baseFee = block.baseFeePerGas ?? 1_000_000_000n;
+  const priorityGwei = params.priorityFeeGwei ?? 1.5;
+  const maxPriorityFeePerGas = BigInt(Math.max(1, Math.round(priorityGwei * 1000))) * 1_000_000n;
+  const maxFeePerGas = baseFee * 2n + maxPriorityFeePerGas;
+
+  let nonce = await client.getTransactionCount({ address: account.address, blockTag: 'latest' });
+
+  // 1. Return any leftover ERC-20 tokens (e.g., unused ftUSD buffer)
+  const uniqueTokens = Array.from(new Set(params.tokenAssets.map((a) => getAddress(a))));
+  for (const token of uniqueTokens) {
+    const [bal, symbol, decimals] = await Promise.all([
+      client.readContract({
+        address: token,
+        abi: ERC20_ABI,
+        functionName: 'balanceOf',
+        args: [account.address],
+      }),
+      client.readContract({ address: token, abi: ERC20_ABI, functionName: 'symbol' }).catch(() => token.slice(0, 8)),
+      client.readContract({ address: token, abi: ERC20_ABI, functionName: 'decimals' }).catch(() => 18),
+    ]);
+    if (bal <= 0n) continue;
+    log(`Returning ${formatUnits(bal, Number(decimals))} ${symbol} to ${params.recipient}...`);
+    const signed = await account.signTransaction({
+      chainId: mainnet.id,
+      type: 'eip1559',
+      nonce: nonce++,
+      to: token,
+      data: encodeFunctionData({
+        abi: ERC20_ABI,
+        functionName: 'transfer',
+        args: [params.recipient, bal],
+      }),
+      value: 0n,
+      gas: ERC20_TRANSFER_GAS_LIMIT,
+      maxFeePerGas,
+      maxPriorityFeePerGas,
+    });
+    const hash = await client.sendRawTransaction({ serializedTransaction: signed });
+    txHashes.push(hash);
+    log(`Sent ${symbol} return tx: ${hash}`);
+    await client.waitForTransactionReceipt({ hash });
+  }
+
+  // 2. Return any leftover ETH after token transfers settle
+  const ethBal = await client.getBalance({ address: account.address });
+  const latestBlock = await client.getBlock({ blockTag: 'latest' });
+  const ethMaxFee = (latestBlock.baseFeePerGas ?? baseFee) * 2n + maxPriorityFeePerGas;
+  const sweepWei = computeSweepableEth(ethBal, ethMaxFee, ETH_TRANSFER_GAS_LIMIT);
+  if (sweepWei > 0n) {
+    log(`Returning ${formatUnits(sweepWei, 18).slice(0, 8)} ETH to ${params.recipient}...`);
+    const signed = await account.signTransaction({
+      chainId: mainnet.id,
+      type: 'eip1559',
+      nonce,
+      to: params.recipient,
+      data: '0x',
+      value: sweepWei,
+      gas: ETH_TRANSFER_GAS_LIMIT,
+      maxFeePerGas: ethMaxFee,
+      maxPriorityFeePerGas,
+    });
+    const hash = await client.sendRawTransaction({ serializedTransaction: signed });
+    txHashes.push(hash);
+    log(`Sent ETH return tx: ${hash}`);
+    await client.waitForTransactionReceipt({ hash });
+  } else {
+    log('No leftover ETH above gas cost to return.');
+  }
+
+  return { txHashes };
 }

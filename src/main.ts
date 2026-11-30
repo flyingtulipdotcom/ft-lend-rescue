@@ -8,6 +8,7 @@ import {
   normalizePrivateKey,
   sendBundleToBuilder,
   signRescueBundle,
+  sweepSponsorLeftovers,
   validateRescueAddresses,
   type PositionSnapshot,
 } from './rescue';
@@ -32,6 +33,7 @@ const sponsorKeyEl = $<HTMLInputElement>('sponsorKey');
 const compromisedKeyEl = $<HTMLInputElement>('compromisedKey');
 const runBtn = $<HTMLButtonElement>('runBtn');
 const stopBtn = $<HTMLButtonElement>('stopBtn');
+const sweepBtn = $<HTMLButtonElement>('sweepBtn');
 const logEl = $<HTMLPreElement>('log');
 
 let currentSnapshot: PositionSnapshot | null = null;
@@ -58,8 +60,8 @@ function renderSnapshot(snap: PositionSnapshot) {
           .map((d) => {
             const enough = d.sponsorBalance >= d.repayBufferAmount;
             const status = enough
-              ? `<span class="pill-ok">Ready</span> (new wallet has ${formatUnits(d.sponsorBalance, d.decimals)} ${escapeHtml(d.symbol)})`
-              : `<span class="pill-err">Needs at least ${formatUnits(d.repayBufferAmount, d.decimals)} ${escapeHtml(d.symbol)}</span> (new wallet has ${formatUnits(d.sponsorBalance, d.decimals)})`;
+              ? `<span class="pill-ok">Ready</span> (sponsor wallet has ${formatUnits(d.sponsorBalance, d.decimals)} ${escapeHtml(d.symbol)})`
+              : `<span class="pill-err">Needs at least ${formatUnits(d.repayBufferAmount, d.decimals)} ${escapeHtml(d.symbol)}</span> (sponsor wallet has ${formatUnits(d.sponsorBalance, d.decimals)})`;
             return `<li><strong>${formatUnits(d.fullDebt, d.decimals)} ${escapeHtml(d.symbol)}</strong> debt — ${status}</li>`;
           })
           .join('')}</ul>`;
@@ -73,22 +75,22 @@ function renderSnapshot(snap: PositionSnapshot) {
               c.hold > 0n
                 ? ` <span class="pill-warn">(${formatUnits(c.hold, c.decimals)} locked in an open order)</span>`
                 : '';
-            return `<li><strong>${formatUnits(c.avail, c.decimals)} ${escapeHtml(c.symbol)}</strong> ready to move to new wallet${holdNote}</li>`;
+            return `<li><strong>${formatUnits(c.avail, c.decimals)} ${escapeHtml(c.symbol)}</strong> ready to move to your new safe wallet${holdNote}</li>`;
           })
           .join('')}</ul>`;
 
   const ethOk = snap.sponsorEthBalance >= snap.totalSponsorEthNeededWei;
   const ethStatus = ethOk
     ? `<span class="pill-ok">Ready</span> (${formatUnits(snap.sponsorEthBalance, 18).slice(0, 8)} ETH available, needs ~${formatUnits(snap.totalSponsorEthNeededWei, 18).slice(0, 8)} ETH)`
-    : `<span class="pill-err">Needs at least ${formatUnits(snap.totalSponsorEthNeededWei, 18).slice(0, 8)} ETH for gas</span> (new wallet has ${formatUnits(snap.sponsorEthBalance, 18).slice(0, 8)} ETH)`;
+    : `<span class="pill-err">Needs at least ${formatUnits(snap.totalSponsorEthNeededWei, 18).slice(0, 8)} ETH for gas</span> (sponsor wallet has ${formatUnits(snap.sponsorEthBalance, 18).slice(0, 8)} ETH)`;
 
   summaryEl.innerHTML = `
     <p><strong>Block:</strong> ${snap.blockNumber.toString()}</p>
-    <p><strong>Loan to repay:</strong></p>
+    <p><strong>Loan to repay (paid by sponsor <code>${escapeHtml(snap.sponsor)}</code>):</strong></p>
     ${debtsHtml}
-    <p><strong>Collateral to move to <code>${escapeHtml(snap.recipient)}</code>:</strong></p>
+    <p><strong>Collateral going straight to your new safe receiving wallet (<code>${escapeHtml(snap.recipient)}</code>):</strong></p>
     ${collHtml}
-    <p><strong>New wallet ETH for gas:</strong> ${ethStatus}</p>
+    <p><strong>Sponsor wallet ETH for gas:</strong> ${ethStatus}</p>
   `;
 
   const txs = buildRescueTransactions(snap);
@@ -133,11 +135,47 @@ stopBtn.addEventListener('click', () => {
   appendLog('Stop requested. Halting after current round.');
 });
 
+sweepBtn.addEventListener('click', async () => {
+  if (!currentSnapshot) return;
+  sweepBtn.disabled = true;
+  runBtn.disabled = true;
+  try {
+    const sponsorKey = normalizePrivateKey(sponsorKeyEl.value);
+    const { privateKeyToAccount } = await import('viem/accounts');
+    const sponsorAccount = privateKeyToAccount(sponsorKey);
+    if (sponsorAccount.address.toLowerCase() !== currentSnapshot.sponsor.toLowerCase()) {
+      throw new Error(
+        `Sponsor key does not match ${currentSnapshot.sponsor} (got ${sponsorAccount.address}).`,
+      );
+    }
+    appendLog(`Checking sponsor wallet (${currentSnapshot.sponsor}) for leftover tokens and ETH...`);
+    const { txHashes } = await sweepSponsorLeftovers({
+      sponsorKey,
+      recipient: currentSnapshot.recipient,
+      tokenAssets: currentSnapshot.debts.map((d) => d.asset),
+      rpcUrl: rpcUrlEl.value.trim() || DEFAULT_RPC_URL,
+      priorityFeeGwei: Number(priorityGweiEl.value) || 2,
+      onLog: appendLog,
+    });
+    if (txHashes.length === 0) {
+      appendLog('Nothing left in the sponsor wallet to return.');
+    } else {
+      appendLog(`Done! Returned leftovers to ${currentSnapshot.recipient}.`);
+    }
+  } catch (err) {
+    appendLog(`Sweep error: ${err instanceof Error ? err.message : String(err)}`);
+  } finally {
+    sweepBtn.disabled = false;
+    runBtn.disabled = false;
+  }
+});
+
 runBtn.addEventListener('click', async () => {
   if (!currentSnapshot) return;
   logEl.textContent = '';
   stopRequested = false;
   runBtn.disabled = true;
+  sweepBtn.disabled = true;
   stopBtn.classList.remove('hidden');
 
   try {
@@ -146,7 +184,6 @@ runBtn.addEventListener('click', async () => {
     const sponsorKey = normalizePrivateKey(sponsorKeyEl.value);
     const compromisedKey = normalizePrivateKey(compromisedKeyEl.value);
 
-    // Refresh live nonces and baseFee right before signing
     appendLog('Refreshing latest block, nonces, and balances...');
     const fresh = await inspectPosition({
       compromised: currentSnapshot.compromised,
@@ -161,13 +198,13 @@ runBtn.addEventListener('click', async () => {
     for (const d of fresh.debts) {
       if (d.sponsorBalance < d.repayBufferAmount) {
         throw new Error(
-          `New wallet needs at least ${formatUnits(d.repayBufferAmount, d.decimals)} ${d.symbol} before starting.`,
+          `Sponsor wallet needs at least ${formatUnits(d.repayBufferAmount, d.decimals)} ${d.symbol} before starting.`,
         );
       }
     }
     if (fresh.sponsorEthBalance < fresh.totalSponsorEthNeededWei) {
       throw new Error(
-        `New wallet needs at least ${formatUnits(fresh.totalSponsorEthNeededWei, 18)} ETH for gas.`,
+        `Sponsor wallet needs at least ${formatUnits(fresh.totalSponsorEthNeededWei, 18)} ETH for gas.`,
       );
     }
 
@@ -198,7 +235,6 @@ runBtn.addEventListener('click', async () => {
         appendLog(`Accepted for block ${targetBlock.toString()}. Waiting for inclusion...`);
       }
 
-      // Wait ~12s (one Ethereum block) and check receipt
       for (let i = 0; i < 4 && !stopRequested; i++) {
         await new Promise((r) => setTimeout(r, 3000));
         const receipt = await client
@@ -210,7 +246,7 @@ runBtn.addEventListener('click', async () => {
               `SUCCESS! Confirmed in block ${receipt.blockNumber.toString()}. Funds moved to ${fresh.recipient}.`,
             );
             appendLog(`Etherscan: https://etherscan.io/tx/${lastTxHash}`);
-            sponsorKeyEl.value = '';
+            appendLog('Click "Return Leftover Sponsor ETH & Tokens to Safe Wallet" if you want to sweep any unused balance back to your safe wallet.');
             compromisedKeyEl.value = '';
             return;
           }
@@ -226,6 +262,7 @@ runBtn.addEventListener('click', async () => {
     appendLog(`Error: ${err instanceof Error ? err.message : String(err)}`);
   } finally {
     runBtn.disabled = false;
+    sweepBtn.disabled = false;
     stopBtn.classList.add('hidden');
   }
 });
