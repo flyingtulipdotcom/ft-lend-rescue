@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Flying Tulip — Lending Position Recovery Helper</title>
+    <link rel="stylesheet" href="./src/style.css" />
+  </head>
+  <body>
+    <main class="container">
+      <header class="header">
+        <h1>Flying Tulip Lending Recovery</h1>
+        <p class="subtitle">
+          Pay off a loan from a new safe wallet and move all remaining collateral straight to your new wallet in one protected step.
+        </p>
+      </header>
+
+      <section class="banner">
+        <strong>100% local in your browser:</strong>
+        Everything runs only on your device. No keys or phrases are ever sent to any server, saved, or logged. Never share your private key or recovery phrase with anyone in Discord or Telegram.
+      </section>
+
+      <section class="card" id="step-1">
+        <h2>Step 1 — Check Your Position</h2>
+        <p class="hint">Enter only public wallet addresses (starting with <code>0x</code>) to inspect your loan and collateral.</p>
+        <div class="field">
+          <label for="compromised">Old (compromised) wallet address</label>
+          <input id="compromised" type="text" placeholder="0x..." autocomplete="off" spellcheck="false" />
+        </div>
+        <div class="field">
+          <label for="sponsor">New safe wallet address (pays the loan &amp; receives your funds)</label>
+          <input id="sponsor" type="text" placeholder="0x..." autocomplete="off" spellcheck="false" />
+        </div>
+        <details class="advanced">
+          <summary>Advanced options (optional)</summary>
+          <div class="field">
+            <label for="recipient">Separate recipient address (leave blank to send to the new wallet above)</label>
+            <input id="recipient" type="text" placeholder="0x... (optional)" autocomplete="off" spellcheck="false" />
+          </div>
+          <div class="field">
+            <label for="rpcUrl">Ethereum RPC URL</label>
+            <input id="rpcUrl" type="text" value="https://ethereum-rpc.publicnode.com" autocomplete="off" spellcheck="false" />
+          </div>
+          <div class="field">
+            <label for="builderUrl">Protected Block Builder URL</label>
+            <input id="builderUrl" type="text" value="https://rpc.titanbuilder.xyz" autocomplete="off" spellcheck="false" />
+          </div>
+          <div class="field">
+            <label for="priorityGwei">Priority tip (Gwei)</label>
+            <input id="priorityGwei" type="number" min="1" max="100" step="0.5" value="2" />
+          </div>
+        </details>
+        <button id="checkBtn" class="btn primary">Check Position</button>
+        <div id="checkError" class="error hidden"></div>
+      </section>
+
+      <section class="card hidden" id="step-2">
+        <h2>Step 2 — Review Plan &amp; Balances</h2>
+        <div id="summary"></div>
+        <div id="txPlan"></div>
+      </section>
+
+      <section class="card hidden" id="step-3">
+        <h2>Step 3 — Sign Locally &amp; Move Funds Safely</h2>
+        <p class="hint">
+          Your browser signs both steps locally in memory and sends them together in one protected block so the old wallet never holds leftover funds or ETH.
+        </p>
+        <div class="field">
+          <label for="sponsorKey">New safe wallet private key (stays in your browser memory only)</label>
+          <input id="sponsorKey" type="password" placeholder="0x..." autocomplete="off" spellcheck="false" />
+        </div>
+        <div class="field">
+          <label for="compromisedKey">Old wallet private key (stays in your browser memory only)</label>
+          <input id="compromisedKey" type="password" placeholder="0x..." autocomplete="off" spellcheck="false" />
+        </div>
+        <div class="actions">
+          <button id="runBtn" class="btn primary">Repay Loan &amp; Move Funds to New Wallet</button>
+          <button id="stopBtn" class="btn secondary hidden">Stop</button>
+        </div>
+        <pre id="log" class="log hidden"></pre>
+      </section>
+
+      <footer class="footer">
+        Ethereum Mainnet PositionsManager: <code>0xbe4050a73a7Fb384c65E885a15C33461A4B20055</code>
+      </footer>
+    </main>
+    <script type="module" src="./src/main.ts"></script>
+  </body>
+</html>

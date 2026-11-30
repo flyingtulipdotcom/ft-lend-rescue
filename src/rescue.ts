@@ -1,0 +1,435 @@
+import {
+  createPublicClient,
+  encodeFunctionData,
+  formatUnits,
+  getAddress,
+  http,
+  isAddress,
+  maxUint256,
+  numberToHex,
+  parseAbi,
+  type Address,
+  type Hex,
+} from 'viem';
+import { mainnet } from 'viem/chains';
+import { privateKeyToAccount } from 'viem/accounts';
+
+export const POSITIONS_MANAGER_ETH: Address =
+  '0xbe4050a73a7Fb384c65E885a15C33461A4B20055';
+
+export const DEFAULT_RPC_URL = 'https://ethereum-rpc.publicnode.com';
+export const DEFAULT_BUILDER_URL = 'https://rpc.titanbuilder.xyz';
+
+export const APPROVE_GAS_LIMIT = 75_000n;
+export const REPAY_FOR_GAS_LIMIT = 300_000n;
+export const ETH_TRANSFER_GAS_LIMIT = 21_000n;
+export const WITHDRAW_GAS_LIMIT = 350_000n;
+
+export const POSITIONS_MANAGER_ABI = parseAbi([
+  'function userCollateralAssets(address user) view returns (address[])',
+  'function userDebtAssets(address user) view returns (address[])',
+  'function getBalance(address user, address token) view returns (uint256 avail, uint256 holdBal)',
+  'function debtShares(address user, address asset) view returns (uint256)',
+  'function totalDebtShares(address asset) view returns (uint256)',
+  'function astate(address asset) view returns (uint256 borrowIndexWad, uint256 cash, uint256 borrows, uint256 totalSupplied, uint256 reserves, uint256 totalSuppliedTime, uint40 lastAccrual, uint32 epoch)',
+  'function repayFor(address borrower, address asset, uint256 amount)',
+  'function withdraw(address user, address asset, uint256 amt, address to)',
+]);
+
+export const ERC20_ABI = parseAbi([
+  'function symbol() view returns (string)',
+  'function decimals() view returns (uint8)',
+  'function balanceOf(address owner) view returns (uint256)',
+  'function allowance(address owner, address spender) view returns (uint256)',
+  'function approve(address spender, uint256 amount) returns (bool)',
+]);
+
+export interface CollateralItem {
+  asset: Address;
+  symbol: string;
+  decimals: number;
+  avail: bigint;
+  hold: bigint;
+}
+
+export interface DebtItem {
+  asset: Address;
+  symbol: string;
+  decimals: number;
+  fullDebt: bigint;
+  repayBufferAmount: bigint;
+  sponsorBalance: bigint;
+  sponsorAllowance: bigint;
+}
+
+export interface PositionSnapshot {
+  compromised: Address;
+  sponsor: Address;
+  recipient: Address;
+  blockNumber: bigint;
+  baseFeePerGas: bigint;
+  maxPriorityFeePerGas: bigint;
+  maxFeePerGas: bigint;
+  sponsorEthBalance: bigint;
+  sponsorNonce: number;
+  compromisedNonce: number;
+  collaterals: CollateralItem[];
+  debts: DebtItem[];
+  gasFundingWei: bigint;
+  sponsorGasWei: bigint;
+  totalSponsorEthNeededWei: bigint;
+}
+
+export interface RescueTxSpec {
+  signer: 'sponsor' | 'compromised';
+  label: string;
+  to: Address;
+  data: Hex;
+  value: bigint;
+  gas: bigint;
+}
+
+/**
+ * Ceiling division matching PositionsManager.sol:969:
+ * Math.mulDiv(userShares, borrows, assetTotalShares, Math.Rounding.Ceil)
+ */
+export function computeFullDebt(
+  userShares: bigint,
+  borrows: bigint,
+  totalShares: bigint,
+): bigint {
+  if (userShares <= 0n || borrows <= 0n || totalShares <= 0n) return 0n;
+  return (userShares * borrows + totalShares - 1n) / totalShares;
+}
+
+/**
+ * Adds a small 1% + 1000 wei buffer for per-block interest accrual.
+ * PositionsManager.repayFor(..., maxUint256) pulls only the exact accrued fullDebt.
+ */
+export function computeRepayBuffer(fullDebt: bigint): bigint {
+  if (fullDebt <= 0n) return 0n;
+  return fullDebt + fullDebt / 100n + 1_000n;
+}
+
+export function computeGasFundingWei(
+  withdrawCount: number,
+  maxFeePerGas: bigint,
+  withdrawGasLimit: bigint = WITHDRAW_GAS_LIMIT,
+): bigint {
+  if (withdrawCount <= 0) return 0n;
+  return BigInt(withdrawCount) * withdrawGasLimit * maxFeePerGas;
+}
+
+export function validateRescueAddresses(
+  compromisedRaw: string,
+  sponsorRaw: string,
+  recipientRaw: string,
+): { compromised: Address; sponsor: Address; recipient: Address } {
+  const c = compromisedRaw.trim();
+  const s = sponsorRaw.trim();
+  const r = (recipientRaw.trim() || s);
+  if (!isAddress(c)) throw new Error('Old wallet address is not a valid 0x address.');
+  if (!isAddress(s)) throw new Error('New wallet address is not a valid 0x address.');
+  if (!isAddress(r)) throw new Error('Recipient wallet address is not a valid 0x address.');
+  const compromised = getAddress(c);
+  const sponsor = getAddress(s);
+  const recipient = getAddress(r);
+  if (sponsor.toLowerCase() === compromised.toLowerCase()) {
+    throw new Error('New wallet address must be different from the old compromised wallet.');
+  }
+  if (recipient.toLowerCase() === compromised.toLowerCase()) {
+    throw new Error('Recipient address must be different from the old compromised wallet.');
+  }
+  return { compromised, sponsor, recipient };
+}
+
+export function normalizePrivateKey(raw: string): Hex {
+  const cleaned = raw.trim();
+  const withPrefix = cleaned.startsWith('0x') ? cleaned : `0x${cleaned}`;
+  if (!/^0x[0-9a-fA-F]{64}$/.test(withPrefix)) {
+    throw new Error('Private key must be 64 hexadecimal characters (with or without 0x).');
+  }
+  return withPrefix as Hex;
+}
+
+export function buildRescueTransactions(snapshot: PositionSnapshot): RescueTxSpec[] {
+  const txs: RescueTxSpec[] = [];
+
+  for (const debt of snapshot.debts) {
+    if (debt.fullDebt <= 0n) continue;
+    if (debt.sponsorAllowance < debt.repayBufferAmount) {
+      txs.push({
+        signer: 'sponsor',
+        label: `Approve ${debt.symbol} for loan repayment`,
+        to: debt.asset,
+        data: encodeFunctionData({
+          abi: ERC20_ABI,
+          functionName: 'approve',
+          args: [POSITIONS_MANAGER_ETH, debt.repayBufferAmount],
+        }),
+        value: 0n,
+        gas: APPROVE_GAS_LIMIT,
+      });
+    }
+    txs.push({
+      signer: 'sponsor',
+      label: `Repay full ${debt.symbol} loan on behalf of old wallet`,
+      to: POSITIONS_MANAGER_ETH,
+      data: encodeFunctionData({
+        abi: POSITIONS_MANAGER_ABI,
+        functionName: 'repayFor',
+        args: [snapshot.compromised, debt.asset, maxUint256],
+      }),
+      value: 0n,
+      gas: REPAY_FOR_GAS_LIMIT,
+    });
+  }
+
+  const withdrawable = snapshot.collaterals.filter((c) => c.avail > 0n);
+  if (withdrawable.length === 0) {
+    return txs;
+  }
+
+  txs.push({
+    signer: 'sponsor',
+    label: `Send exact gas ETH (${formatUnits(snapshot.gasFundingWei, 18)} ETH) for withdrawal`,
+    to: snapshot.compromised,
+    data: '0x',
+    value: snapshot.gasFundingWei,
+    gas: ETH_TRANSFER_GAS_LIMIT,
+  });
+
+  for (const col of withdrawable) {
+    txs.push({
+      signer: 'compromised',
+      label: `Withdraw ${formatUnits(col.avail, col.decimals)} ${col.symbol} directly to new wallet`,
+      to: POSITIONS_MANAGER_ETH,
+      data: encodeFunctionData({
+        abi: POSITIONS_MANAGER_ABI,
+        functionName: 'withdraw',
+        args: [snapshot.compromised, col.asset, col.avail, snapshot.recipient],
+      }),
+      value: 0n,
+      gas: WITHDRAW_GAS_LIMIT,
+    });
+  }
+
+  return txs;
+}
+
+export async function inspectPosition(params: {
+  compromised: Address;
+  sponsor: Address;
+  recipient: Address;
+  rpcUrl?: string;
+  priorityFeeGwei?: number;
+}): Promise<PositionSnapshot> {
+  const client = createPublicClient({
+    chain: mainnet,
+    transport: http(params.rpcUrl || DEFAULT_RPC_URL),
+  });
+
+  const [
+    block,
+    collateralAssets,
+    debtAssets,
+    sponsorEthBalance,
+    sponsorNonce,
+    compromisedNonce,
+  ] = await Promise.all([
+    client.getBlock({ blockTag: 'latest' }),
+    client.readContract({
+      address: POSITIONS_MANAGER_ETH,
+      abi: POSITIONS_MANAGER_ABI,
+      functionName: 'userCollateralAssets',
+      args: [params.compromised],
+    }),
+    client.readContract({
+      address: POSITIONS_MANAGER_ETH,
+      abi: POSITIONS_MANAGER_ABI,
+      functionName: 'userDebtAssets',
+      args: [params.compromised],
+    }),
+    client.getBalance({ address: params.sponsor }),
+    client.getTransactionCount({ address: params.sponsor, blockTag: 'latest' }),
+    client.getTransactionCount({ address: params.compromised, blockTag: 'latest' }),
+  ]);
+
+  const baseFeePerGas = block.baseFeePerGas ?? 1_000_000_000n;
+  const priorityGwei = params.priorityFeeGwei ?? 2;
+  const maxPriorityFeePerGas = BigInt(Math.max(1, Math.round(priorityGwei * 1000))) * 1_000_000n;
+  // 2x base fee + priority fee gives strong inclusion headroom across several blocks.
+  const maxFeePerGas = baseFeePerGas * 2n + maxPriorityFeePerGas;
+
+  const collaterals: CollateralItem[] = await Promise.all(
+    collateralAssets.map(async (asset) => {
+      const [[avail, hold], symbol, decimals] = await Promise.all([
+        client.readContract({
+          address: POSITIONS_MANAGER_ETH,
+          abi: POSITIONS_MANAGER_ABI,
+          functionName: 'getBalance',
+          args: [params.compromised, asset],
+        }),
+        client.readContract({ address: asset, abi: ERC20_ABI, functionName: 'symbol' }).catch(() => asset.slice(0, 8)),
+        client.readContract({ address: asset, abi: ERC20_ABI, functionName: 'decimals' }).catch(() => 18),
+      ]);
+      return { asset: getAddress(asset), symbol, decimals: Number(decimals), avail, hold };
+    }),
+  );
+
+  const debts: DebtItem[] = await Promise.all(
+    debtAssets.map(async (asset) => {
+      const [userShares, totalShares, assetState, symbol, decimals, sponsorBalance, sponsorAllowance] =
+        await Promise.all([
+          client.readContract({
+            address: POSITIONS_MANAGER_ETH,
+            abi: POSITIONS_MANAGER_ABI,
+            functionName: 'debtShares',
+            args: [params.compromised, asset],
+          }),
+          client.readContract({
+            address: POSITIONS_MANAGER_ETH,
+            abi: POSITIONS_MANAGER_ABI,
+            functionName: 'totalDebtShares',
+            args: [asset],
+          }),
+          client.readContract({
+            address: POSITIONS_MANAGER_ETH,
+            abi: POSITIONS_MANAGER_ABI,
+            functionName: 'astate',
+            args: [asset],
+          }),
+          client.readContract({ address: asset, abi: ERC20_ABI, functionName: 'symbol' }).catch(() => asset.slice(0, 8)),
+          client.readContract({ address: asset, abi: ERC20_ABI, functionName: 'decimals' }).catch(() => 6),
+          client.readContract({
+            address: asset,
+            abi: ERC20_ABI,
+            functionName: 'balanceOf',
+            args: [params.sponsor],
+          }),
+          client.readContract({
+            address: asset,
+            abi: ERC20_ABI,
+            functionName: 'allowance',
+            args: [params.sponsor, POSITIONS_MANAGER_ETH],
+          }),
+        ]);
+      const borrows = assetState[2];
+      const fullDebt = computeFullDebt(userShares, borrows, totalShares);
+      return {
+        asset: getAddress(asset),
+        symbol,
+        decimals: Number(decimals),
+        fullDebt,
+        repayBufferAmount: computeRepayBuffer(fullDebt),
+        sponsorBalance,
+        sponsorAllowance,
+      };
+    }),
+  );
+
+  const withdrawableCount = collaterals.filter((c) => c.avail > 0n).length;
+  const gasFundingWei = computeGasFundingWei(withdrawableCount, maxFeePerGas);
+
+  let sponsorGasUnits = withdrawableCount > 0 ? ETH_TRANSFER_GAS_LIMIT : 0n;
+  for (const d of debts) {
+    if (d.fullDebt <= 0n) continue;
+    if (d.sponsorAllowance < d.repayBufferAmount) sponsorGasUnits += APPROVE_GAS_LIMIT;
+    sponsorGasUnits += REPAY_FOR_GAS_LIMIT;
+  }
+  const sponsorGasWei = sponsorGasUnits * maxFeePerGas;
+
+  return {
+    compromised: params.compromised,
+    sponsor: params.sponsor,
+    recipient: params.recipient,
+    blockNumber: block.number,
+    baseFeePerGas,
+    maxPriorityFeePerGas,
+    maxFeePerGas,
+    sponsorEthBalance,
+    sponsorNonce,
+    compromisedNonce,
+    collaterals,
+    debts,
+    gasFundingWei,
+    sponsorGasWei,
+    totalSponsorEthNeededWei: gasFundingWei + sponsorGasWei,
+  };
+}
+
+export async function signRescueBundle(params: {
+  snapshot: PositionSnapshot;
+  sponsorKey: Hex;
+  compromisedKey: Hex;
+}): Promise<{ signedTxs: Hex[]; txSpecs: RescueTxSpec[] }> {
+  const sponsorAccount = privateKeyToAccount(params.sponsorKey);
+  const compromisedAccount = privateKeyToAccount(params.compromisedKey);
+
+  if (sponsorAccount.address.toLowerCase() !== params.snapshot.sponsor.toLowerCase()) {
+    throw new Error(
+      `New wallet key does not match ${params.snapshot.sponsor} (got ${sponsorAccount.address}).`,
+    );
+  }
+  if (compromisedAccount.address.toLowerCase() !== params.snapshot.compromised.toLowerCase()) {
+    throw new Error(
+      `Old wallet key does not match ${params.snapshot.compromised} (got ${compromisedAccount.address}).`,
+    );
+  }
+
+  const txSpecs = buildRescueTransactions(params.snapshot);
+  let sNonce = params.snapshot.sponsorNonce;
+  let cNonce = params.snapshot.compromisedNonce;
+  const signedTxs: Hex[] = [];
+
+  for (const spec of txSpecs) {
+    const account = spec.signer === 'sponsor' ? sponsorAccount : compromisedAccount;
+    const nonce = spec.signer === 'sponsor' ? sNonce++ : cNonce++;
+    const signed = await account.signTransaction({
+      chainId: mainnet.id,
+      type: 'eip1559',
+      nonce,
+      to: spec.to,
+      data: spec.data,
+      value: spec.value,
+      gas: spec.gas,
+      maxFeePerGas: params.snapshot.maxFeePerGas,
+      maxPriorityFeePerGas: params.snapshot.maxPriorityFeePerGas,
+    });
+    signedTxs.push(signed);
+  }
+
+  return { signedTxs, txSpecs };
+}
+
+export async function sendBundleToBuilder(params: {
+  builderUrl: string;
+  signedTxs: Hex[];
+  targetBlock: bigint;
+}): Promise<{ ok: boolean; result?: unknown; error?: string }> {
+  const res = await fetch(params.builderUrl, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'eth_sendBundle',
+      params: [
+        {
+          txs: params.signedTxs,
+          blockNumber: numberToHex(params.targetBlock),
+        },
+      ],
+    }),
+  });
+  const json = (await res.json().catch(() => null)) as
+    | { result?: unknown; error?: { message?: string } }
+    | null;
+  if (!res.ok || json?.error) {
+    return {
+      ok: false,
+      error: json?.error?.message ?? `HTTP ${res.status}`,
+    };
+  }
+  return { ok: true, result: json?.result };
+}
