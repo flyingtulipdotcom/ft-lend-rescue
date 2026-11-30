@@ -8,6 +8,7 @@ import {
   normalizePrivateKey,
   sendBundleToBuilder,
   signRescueBundle,
+  simulateRescueBundle,
   sweepSponsorLeftovers,
   validateRescueAddresses,
   type PositionSnapshot,
@@ -114,6 +115,9 @@ checkBtn.addEventListener('click', async () => {
       sponsorEl.value,
       recipientEl.value,
     );
+    compromisedEl.value = addrs.compromised;
+    sponsorEl.value = addrs.sponsor;
+    recipientEl.value = addrs.recipient;
     const snap = await inspectPosition({
       ...addrs,
       rpcUrl: rpcUrlEl.value.trim() || DEFAULT_RPC_URL,
@@ -207,6 +211,17 @@ runBtn.addEventListener('click', async () => {
         `Sponsor wallet needs at least ${formatUnits(fresh.totalSponsorEthNeededWei, 18)} ETH for gas.`,
       );
     }
+
+    appendLog('Simulating entire bundle on Ethereum state before signing/submitting...');
+    const sim = await simulateRescueBundle({ snapshot: fresh, rpcUrl });
+    for (let i = 0; i < sim.steps.length; i++) {
+      const s = sim.steps[i];
+      appendLog(`  Sim step ${i + 1}: ${s.status.toUpperCase()} (${s.gasUsed.toString()} gas) — ${s.label}`);
+    }
+    if (!sim.ok) {
+      throw new Error(`Pre-submission simulation failed — bundle NOT submitted. ${sim.error ?? ''}`);
+    }
+    appendLog('Full-bundle simulation passed! Proceeding to local signing...');
 
     appendLog('Signing protected transaction sequence locally in browser...');
     const { signedTxs } = await signRescueBundle({

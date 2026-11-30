@@ -20,10 +20,10 @@ export const POSITIONS_MANAGER_ETH: Address =
 export const DEFAULT_RPC_URL = 'https://ethereum-rpc.publicnode.com';
 export const DEFAULT_BUILDER_URL = 'https://rpc.titanbuilder.xyz';
 
-export const APPROVE_GAS_LIMIT = 75_000n;
-export const REPAY_FOR_GAS_LIMIT = 300_000n;
+export const APPROVE_GAS_LIMIT = 90_000n;
+export const REPAY_FOR_GAS_LIMIT = 500_000n;
 export const ETH_TRANSFER_GAS_LIMIT = 21_000n;
-export const WITHDRAW_GAS_LIMIT = 350_000n;
+export const WITHDRAW_GAS_LIMIT = 750_000n;
 
 export const POSITIONS_MANAGER_ABI = parseAbi([
   'function userCollateralAssets(address user) view returns (address[])',
@@ -133,17 +133,38 @@ export function computeGasFundingWei(
   return BigInt(withdrawCount) * withdrawGasLimit * maxFeePerGas;
 }
 
+export function normalizeAddressInput(raw: string): string {
+  let cleaned = raw.replace(/[\s\u200B-\u200D\uFEFF]/g, '');
+  if (/^[Oo0][Xx][0-9a-fA-F]{40}$/.test(cleaned)) {
+    cleaned = `0x${cleaned.slice(2)}`;
+  } else if (/^[0-9a-fA-F]{40}$/.test(cleaned)) {
+    cleaned = `0x${cleaned}`;
+  }
+  // If all-uppercase hex (e.g. 0xABCD...), lowercase before getAddress so EIP-55 checksum is applied.
+  // Preserve mixed-case strings so viem's strict EIP-55 check still catches mistyped checksummed addresses.
+  if (/^0x[0-9A-F]{40}$/.test(cleaned)) {
+    cleaned = cleaned.toLowerCase();
+  }
+  return cleaned;
+}
+
 export function validateRescueAddresses(
   compromisedRaw: string,
   sponsorRaw: string,
   recipientRaw: string,
 ): { compromised: Address; sponsor: Address; recipient: Address } {
-  const c = compromisedRaw.trim();
-  const s = sponsorRaw.trim();
-  const r = recipientRaw.trim();
-  if (!isAddress(c)) throw new Error('Old (compromised) wallet address is not a valid 0x address.');
-  if (!isAddress(s)) throw new Error('Temporary sponsor wallet address is not a valid 0x address.');
-  if (!isAddress(r)) throw new Error('New safe receiving wallet address is not a valid 0x address.');
+  const c = normalizeAddressInput(compromisedRaw);
+  const s = normalizeAddressInput(sponsorRaw);
+  const r = normalizeAddressInput(recipientRaw);
+  if (!isAddress(c)) {
+    throw new Error('Old (compromised) wallet address is not a valid 0x address or has an invalid checksum.');
+  }
+  if (!isAddress(s)) {
+    throw new Error('Temporary sponsor wallet address is not a valid 0x address or has an invalid checksum.');
+  }
+  if (!isAddress(r)) {
+    throw new Error('New safe receiving wallet address is not a valid 0x address or has an invalid checksum.');
+  }
   const compromised = getAddress(c);
   const sponsor = getAddress(s);
   const recipient = getAddress(r);
@@ -418,6 +439,114 @@ export async function signRescueBundle(params: {
   }
 
   return { signedTxs, txSpecs };
+}
+
+export interface SimulationStepResult {
+  label: string;
+  status: 'success' | 'reverted';
+  gasUsed: bigint;
+  error?: string;
+}
+
+export interface BundleSimulationResult {
+  ok: boolean;
+  steps: SimulationStepResult[];
+  error?: string;
+}
+
+/**
+ * Simulates the entire ordered rescue sequence sequentially inside a single
+ * Ethereum block using standard `eth_simulateV1` before any bundle is submitted.
+ */
+export async function simulateRescueBundle(params: {
+  snapshot: PositionSnapshot;
+  rpcUrl?: string;
+}): Promise<BundleSimulationResult> {
+  const txSpecs = buildRescueTransactions(params.snapshot);
+  if (txSpecs.length === 0) {
+    return { ok: false, steps: [], error: 'Nothing to simulate.' };
+  }
+
+  const calls = txSpecs.map((spec) => ({
+    from: spec.signer === 'sponsor' ? params.snapshot.sponsor : params.snapshot.compromised,
+    to: spec.to,
+    data: spec.data,
+    value: numberToHex(spec.value),
+    gas: numberToHex(spec.gas),
+    maxFeePerGas: numberToHex(params.snapshot.maxFeePerGas),
+    maxPriorityFeePerGas: numberToHex(params.snapshot.maxPriorityFeePerGas),
+  }));
+
+  const res = await fetch(params.rpcUrl || DEFAULT_RPC_URL, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'eth_simulateV1',
+      params: [
+        {
+          blockStateCalls: [{ calls }],
+          validation: true,
+        },
+        'latest',
+      ],
+    }),
+  });
+
+  const json = (await res.json().catch(() => null)) as
+    | {
+        result?: Array<{
+          calls?: Array<{
+            status?: string;
+            gasUsed?: string;
+            error?: { message?: string; data?: string };
+          }>;
+        }>;
+        error?: { message?: string };
+      }
+    | null;
+
+  if (!res.ok || json?.error) {
+    return {
+      ok: false,
+      steps: [],
+      error: json?.error?.message ?? `Simulation RPC HTTP ${res.status}`,
+    };
+  }
+
+  const simCalls = json?.result?.[0]?.calls;
+  if (!simCalls || simCalls.length !== txSpecs.length) {
+    return {
+      ok: false,
+      steps: [],
+      error: `Unexpected simulation response length (got ${simCalls?.length ?? 0}, expected ${txSpecs.length}).`,
+    };
+  }
+
+  const steps: SimulationStepResult[] = simCalls.map((call, idx) => {
+    const ok = call.status === '0x1';
+    const gasUsed = call.gasUsed ? BigInt(call.gasUsed) : 0n;
+    const errMsg = call.error?.message ?? (ok ? undefined : 'Transaction reverted in simulation');
+    return {
+      label: txSpecs[idx].label,
+      status: ok ? 'success' : 'reverted',
+      gasUsed,
+      error: errMsg,
+    };
+  });
+
+  const failedIdx = steps.findIndex((s) => s.status !== 'success');
+  if (failedIdx !== -1) {
+    const failed = steps[failedIdx];
+    return {
+      ok: false,
+      steps,
+      error: `Step ${failedIdx + 1} (${failed.label}) failed in simulation: ${failed.error}`,
+    };
+  }
+
+  return { ok: true, steps };
 }
 
 export async function sendBundleToBuilder(params: {

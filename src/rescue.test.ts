@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { decodeFunctionData, maxUint256, type Address } from 'viem';
 import {
   APPROVE_GAS_LIMIT,
@@ -14,6 +14,7 @@ import {
   POSITIONS_MANAGER_ETH,
   REPAY_FOR_GAS_LIMIT,
   signRescueBundle,
+  simulateRescueBundle,
   validateRescueAddresses,
   WITHDRAW_GAS_LIMIT,
   type PositionSnapshot,
@@ -41,6 +42,25 @@ describe('ft-lend-rescue core logic', () => {
     expect(() => validateRescueAddresses(COMPROMISED, SPONSOR, '')).toThrow();
     const ok = validateRescueAddresses(COMPROMISED, SPONSOR, RECIPIENT);
     expect(ok.recipient).toBe(RECIPIENT);
+
+    // Auto-formats Ox typo, whitespace, uppercase 0X, and all-lowercase/all-uppercase via EIP-55 getAddress
+    const formatted = validateRescueAddresses(
+      '  0X1111111111111111111111111111111111111111 ',
+      '2222222222222222222222222222222222222222',
+      'Oxabcdefabcdefabcdefabcdefabcdefabcdefabcd',
+    );
+    expect(formatted.compromised).toBe(COMPROMISED);
+    expect(formatted.sponsor).toBe(SPONSOR);
+    expect(formatted.recipient).toBe('0xABcdEFABcdEFabcdEfAbCdefabcdeFABcDEFabCD');
+
+    // Still rejects invalid mixed-case EIP-55 checksums
+    expect(() =>
+      validateRescueAddresses(
+        COMPROMISED,
+        SPONSOR,
+        '0xabcdefABCDEFabcdefabcdefabcdefabcdefabcd',
+      ),
+    ).toThrow();
   });
 
   it('builds exact ordered rescue transactions (approve -> repayFor(maxUint256) -> gas -> withdraw(exactAvail, recipient))', () => {
@@ -157,5 +177,75 @@ describe('ft-lend-rescue core logic', () => {
     // Balance above gas cost -> exact remainder
     const cost = 21_000n * 20_000_000_000n;
     expect(computeSweepableEth(cost + 12345n, 20_000_000_000n, 21_000n)).toBe(12345n);
+  });
+
+  it('uses >= 750k gas limit for withdrawals and gates submission via eth_simulateV1', async () => {
+    expect(WITHDRAW_GAS_LIMIT).toBeGreaterThanOrEqual(750_000n);
+    expect(REPAY_FOR_GAS_LIMIT).toBeGreaterThanOrEqual(500_000n);
+
+    const snapshot: PositionSnapshot = {
+      compromised: COMPROMISED,
+      sponsor: SPONSOR,
+      recipient: RECIPIENT,
+      blockNumber: 22_000_000n,
+      baseFeePerGas: 1_000_000_000n,
+      maxPriorityFeePerGas: 2_000_000_000n,
+      maxFeePerGas: 4_000_000_000n,
+      sponsorEthBalance: 100_000_000_000_000_000n,
+      sponsorNonce: 0,
+      compromisedNonce: 0,
+      collaterals: [{ asset: WETH, symbol: 'WETH', decimals: 18, avail: 100n, hold: 0n }],
+      debts: [],
+      gasFundingWei: computeGasFundingWei(1, 4_000_000_000n),
+      sponsorGasWei: ETH_TRANSFER_GAS_LIMIT * 4_000_000_000n,
+      totalSponsorEthNeededWei: computeGasFundingWei(1, 4_000_000_000n) + ETH_TRANSFER_GAS_LIMIT * 4_000_000_000n,
+    };
+
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          result: [
+            {
+              calls: [
+                { status: '0x1', gasUsed: '0x5208' },
+                { status: '0x1', gasUsed: '0x7a120' },
+              ],
+            },
+          ],
+        }),
+        { status: 200 },
+      ),
+    );
+
+    const okRes = await simulateRescueBundle({ snapshot, rpcUrl: 'https://rpc.test' });
+    expect(okRes.ok).toBe(true);
+    expect(okRes.steps).toHaveLength(2);
+    expect(okRes.steps[1].gasUsed).toBe(500_000n);
+
+    fetchSpy.mockResolvedValueOnce(
+      new Response(
+        JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          result: [
+            {
+              calls: [
+                { status: '0x1', gasUsed: '0x5208' },
+                { status: '0x0', gasUsed: '0x7a120', error: { message: 'out of gas' } },
+              ],
+            },
+          ],
+        }),
+        { status: 200 },
+      ),
+    );
+
+    const failRes = await simulateRescueBundle({ snapshot, rpcUrl: 'https://rpc.test' });
+    expect(failRes.ok).toBe(false);
+    expect(failRes.error).toContain('out of gas');
+
+    fetchSpy.mockRestore();
   });
 });
