@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { decodeFunctionData, maxUint256, type Address } from 'viem';
+import { decodeFunctionData, maxUint256, parseTransaction, type Address, type Hex } from 'viem';
 import {
   APPROVE_GAS_LIMIT,
   buildRescueTransactions,
@@ -8,6 +8,8 @@ import {
   computeRepayBuffer,
   computeSweepableEth,
   ERC20_ABI,
+  estimateEthTransferGasLimit,
+  ETH_TRANSFER_FALLBACK_GAS_LIMIT,
   ETH_TRANSFER_GAS_LIMIT,
   normalizePrivateKey,
   parsePrefillFromHash,
@@ -16,6 +18,7 @@ import {
   REPAY_FOR_GAS_LIMIT,
   signRescueBundle,
   simulateRescueBundle,
+  sweepSponsorLeftovers,
   validateRescueAddresses,
   WITHDRAW_GAS_LIMIT,
   type PositionSnapshot,
@@ -188,6 +191,237 @@ describe('ft-lend-rescue core logic', () => {
     // Balance above gas cost -> exact remainder
     const cost = 21_000n * 20_000_000_000n;
     expect(computeSweepableEth(cost + 12345n, 20_000_000_000n, 21_000n)).toBe(12345n);
+
+    // EIP-2780 new-account gas (204,600) and fallback gas (250,000)
+    const maxFee = 20_000_000_000n;
+    const eip2780Cost = 204_600n * maxFee;
+    expect(computeSweepableEth(eip2780Cost, maxFee, 204_600n)).toBe(0n);
+    expect(computeSweepableEth(eip2780Cost + 5_000n, maxFee, 204_600n)).toBe(5_000n);
+
+    const fallbackCost = ETH_TRANSFER_FALLBACK_GAS_LIMIT * maxFee;
+    expect(computeSweepableEth(fallbackCost - 1n, maxFee, ETH_TRANSFER_FALLBACK_GAS_LIMIT)).toBe(0n);
+    expect(computeSweepableEth(fallbackCost + 99_999n, maxFee, ETH_TRANSFER_FALLBACK_GAS_LIMIT)).toBe(99_999n);
+  });
+
+  it('estimates ETH transfer gas limit with +20% buffer, 21k floor, value=1n, and 250k fallback', async () => {
+    // Normal EOA transfer (21,000 -> +20% = 25,200) and default value=1n
+    const normalEstimate = vi.fn(async () => 21_000n);
+    const normalLimit = await estimateEthTransferGasLimit(
+      { estimateGas: normalEstimate },
+      SPONSOR,
+      RECIPIENT,
+    );
+    expect(normalEstimate).toHaveBeenCalledWith({
+      account: SPONSOR,
+      to: RECIPIENT,
+      value: 1n,
+    });
+    expect(normalLimit).toBe(25_200n);
+
+    // EIP-2780 new-account transfer (204,600 -> +20% = 245,520)
+    const newAccountEstimate = vi.fn(async () => 204_600n);
+    const newAccountLimit = await estimateEthTransferGasLimit(
+      { estimateGas: newAccountEstimate },
+      SPONSOR,
+      RECIPIENT,
+      1n,
+    );
+    expect(newAccountEstimate).toHaveBeenCalledWith({
+      account: SPONSOR,
+      to: RECIPIENT,
+      value: 1n,
+    });
+    expect(newAccountLimit).toBe(245_520n);
+
+    // Small estimate clamps to minimum ETH_TRANSFER_GAS_LIMIT (21,000)
+    const lowLimit = await estimateEthTransferGasLimit(
+      { estimateGas: async () => 10_000n },
+      SPONSOR,
+      RECIPIENT,
+      1n,
+    );
+    expect(lowLimit).toBe(ETH_TRANSFER_GAS_LIMIT);
+
+    // RPC error falls back cleanly to 250,000 (above EIP-2780's 204,600)
+    const fallbackLimit = await estimateEthTransferGasLimit(
+      {
+        estimateGas: async () => {
+          throw new Error('execution reverted');
+        },
+      },
+      SPONSOR,
+      RECIPIENT,
+      1n,
+    );
+    expect(fallbackLimit).toBe(ETH_TRANSFER_FALLBACK_GAS_LIMIT);
+    expect(fallbackLimit).toBe(250_000n);
+  });
+
+  it('uses snapshot.gasFundingGasLimit or 250k fallback for sponsor -> compromised gas funding tx', () => {
+    const baseSnapshot: PositionSnapshot = {
+      compromised: COMPROMISED,
+      sponsor: SPONSOR,
+      recipient: RECIPIENT,
+      blockNumber: 22_000_000n,
+      baseFeePerGas: 1_000_000_000n,
+      maxPriorityFeePerGas: 2_000_000_000n,
+      maxFeePerGas: 4_000_000_000n,
+      sponsorEthBalance: 100_000_000_000_000_000n,
+      sponsorNonce: 0,
+      compromisedNonce: 0,
+      collaterals: [{ asset: WETH, symbol: 'WETH', decimals: 18, avail: 100n, hold: 0n }],
+      debts: [],
+      gasFundingWei: computeGasFundingWei(1, 4_000_000_000n),
+      sponsorGasWei: ETH_TRANSFER_FALLBACK_GAS_LIMIT * 4_000_000_000n,
+      totalSponsorEthNeededWei:
+        computeGasFundingWei(1, 4_000_000_000n) + ETH_TRANSFER_FALLBACK_GAS_LIMIT * 4_000_000_000n,
+    };
+
+    // Omitted gasFundingGasLimit -> falls back to 250,000n
+    const fallbackTxs = buildRescueTransactions(baseSnapshot);
+    expect(fallbackTxs[0].gas).toBe(ETH_TRANSFER_FALLBACK_GAS_LIMIT);
+
+    // Explicit gasFundingGasLimit (e.g., EIP-7702 delegated compromised EOA) -> uses it
+    const dynamicTxs = buildRescueTransactions({
+      ...baseSnapshot,
+      gasFundingGasLimit: 65_000n,
+    });
+    expect(dynamicTxs[0].gas).toBe(65_000n);
+  });
+
+  it('sweeps leftover ETH with dynamic EIP-2780 gas estimation and rejects reverted receipts', async () => {
+    const sponsorKey = normalizePrivateKey(
+      '0x0000000000000000000000000000000000000000000000000000000000000001',
+    );
+    const txHash: Hex = `0x${'ab'.repeat(32)}`;
+    const baseFee = 10_000_000_000n; // 10 gwei
+    const priorityFee = 2_000_000_000n; // 2 gwei
+    const ethMaxFee = baseFee * 2n + priorityFee; // 22 gwei
+    const ethBal = 1_000_000_000_000_000_000n; // 1 ETH
+
+    let estimateGasCall: { from?: string; to?: string; value?: string } | undefined;
+    let sentRawTx: Hex | undefined;
+
+    const makeRpcMock = (receiptStatus: '0x1' | '0x0', tokenBalHex?: Hex) =>
+      vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
+        const body = JSON.parse(String(init?.body ?? '{}')) as {
+          id: number;
+          method: string;
+          params?: unknown[];
+        };
+        const respond = (result: unknown) =>
+          new Response(JSON.stringify({ jsonrpc: '2.0', id: body.id, result }), { status: 200 });
+
+        switch (body.method) {
+          case 'eth_getBlockByNumber':
+            return respond({
+              number: '0x14fb1e0',
+              baseFeePerGas: `0x${baseFee.toString(16)}`,
+              hash: `0x${'11'.repeat(32)}`,
+              transactions: [],
+            });
+          case 'eth_getTransactionCount':
+            return respond('0x5');
+          case 'eth_call': {
+            const callObj = (body.params?.[0] ?? {}) as { data?: string };
+            // balanceOf(address) selector 0x70a08231
+            if (callObj.data?.startsWith('0x70a08231')) {
+              return respond(tokenBalHex ?? `0x${'0'.repeat(64)}`);
+            }
+            // decimals() selector 0x313ce567
+            if (callObj.data?.startsWith('0x313ce567')) {
+              return respond(`0x${'0'.repeat(62)}06`);
+            }
+            // symbol() selector 0x95d89b41 -> ABI-encoded "ftUSD"
+            return respond(
+              '0x000000000000000000000000000000000000000000000000000000000000002000000000000000000000000000000000000000000000000000000000000000056674555344000000000000000000000000000000000000000000000000000000',
+            );
+          }
+          case 'eth_getBalance':
+            return respond(`0x${ethBal.toString(16)}`);
+          case 'eth_estimateGas':
+            estimateGasCall = body.params?.[0] as { from?: string; to?: string; value?: string };
+            // Simulate EIP-2780 new-account gas estimate (204,600)
+            return respond(`0x${(204_600n).toString(16)}`);
+          case 'eth_sendRawTransaction':
+            sentRawTx = body.params?.[0] as Hex;
+            return respond(txHash);
+          case 'eth_getTransactionReceipt':
+            return respond({
+              transactionHash: txHash,
+              blockHash: `0x${'22'.repeat(32)}`,
+              blockNumber: '0x14fb1e1',
+              transactionIndex: '0x0',
+              from: '0x7E5F4552091A69125d5DfCb7b8C2659029395Bdf',
+              to: RECIPIENT,
+              cumulativeGasUsed: '0x31f38',
+              gasUsed: '0x31f38',
+              effectiveGasPrice: `0x${ethMaxFee.toString(16)}`,
+              logs: [],
+              logsBloom: `0x${'00'.repeat(256)}`,
+              status: receiptStatus,
+              type: '0x2',
+            });
+          default:
+            return respond(null);
+        }
+      });
+
+    // 1. Success path: verifies value: 0x1 passed to eth_estimateGas and signed tx uses 245,520 gas
+    let spy = makeRpcMock('0x1');
+    try {
+      const res = await sweepSponsorLeftovers({
+        sponsorKey,
+        recipient: RECIPIENT,
+        tokenAssets: [],
+        rpcUrl: 'https://rpc.test',
+        priorityFeeGwei: 2,
+      });
+      expect(res.txHashes).toEqual([txHash]);
+      expect(estimateGasCall?.to?.toLowerCase()).toBe(RECIPIENT.toLowerCase());
+      expect(estimateGasCall?.value).toBe('0x1');
+
+      expect(sentRawTx).toBeDefined();
+      const parsed = parseTransaction(sentRawTx!);
+      const expectedGasLimit = (204_600n * 120n) / 100n; // 245,520n
+      expect(parsed.gas).toBe(expectedGasLimit);
+      expect(parsed.value).toBe(ethBal - expectedGasLimit * ethMaxFee);
+    } finally {
+      spy.mockRestore();
+    }
+
+    // 2. Reverted ETH sweep receipt must throw with tx hash
+    spy = makeRpcMock('0x0');
+    try {
+      await expect(
+        sweepSponsorLeftovers({
+          sponsorKey,
+          recipient: RECIPIENT,
+          tokenAssets: [],
+          rpcUrl: 'https://rpc.test',
+          priorityFeeGwei: 2,
+        }),
+      ).rejects.toThrow(txHash);
+    } finally {
+      spy.mockRestore();
+    }
+
+    // 3. Reverted ERC-20 sweep receipt must throw with tx hash
+    const nonZeroTokenBal = `0x${'0'.repeat(62)}64` as Hex; // 100
+    spy = makeRpcMock('0x0', nonZeroTokenBal);
+    try {
+      await expect(
+        sweepSponsorLeftovers({
+          sponsorKey,
+          recipient: RECIPIENT,
+          tokenAssets: [FTUSD],
+          rpcUrl: 'https://rpc.test',
+          priorityFeeGwei: 2,
+        }),
+      ).rejects.toThrow(txHash);
+    } finally {
+      spy.mockRestore();
+    }
   });
 
   it('uses >= 750k gas limit for withdrawals and gates submission via eth_simulateV1', async () => {

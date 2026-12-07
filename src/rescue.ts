@@ -23,6 +23,7 @@ export const DEFAULT_BUILDER_URL = 'https://rpc.titanbuilder.xyz';
 export const APPROVE_GAS_LIMIT = 90_000n;
 export const REPAY_FOR_GAS_LIMIT = 500_000n;
 export const ETH_TRANSFER_GAS_LIMIT = 21_000n;
+export const ETH_TRANSFER_FALLBACK_GAS_LIMIT = 250_000n;
 export const WITHDRAW_GAS_LIMIT = 750_000n;
 
 export const POSITIONS_MANAGER_ABI = parseAbi([
@@ -46,6 +47,36 @@ export const ERC20_ABI = parseAbi([
 ]);
 
 export const ERC20_TRANSFER_GAS_LIMIT = 80_000n;
+
+export interface EthGasEstimator {
+  estimateGas(args: { account: Address; to: Address; value: bigint }): Promise<bigint>;
+}
+
+/**
+ * Dynamically estimates gas for a native ETH transfer to handle EIP-2780
+ * (Glamsterdam new-account state creation cost) and EIP-7702 delegated EOAs.
+ * Applies a +20% safety buffer, clamps at ETH_TRANSFER_GAS_LIMIT, and falls
+ * back to ETH_TRANSFER_FALLBACK_GAS_LIMIT (250,000) if estimation fails.
+ */
+export async function estimateEthTransferGasLimit(
+  client: EthGasEstimator,
+  from: Address,
+  to: Address,
+  value: bigint = 1n,
+): Promise<bigint> {
+  try {
+    const estimated = await client.estimateGas({
+      account: from,
+      to,
+      value,
+    });
+    if (estimated <= 0n) return ETH_TRANSFER_FALLBACK_GAS_LIMIT;
+    const buffered = (estimated * 120n) / 100n;
+    return buffered < ETH_TRANSFER_GAS_LIMIT ? ETH_TRANSFER_GAS_LIMIT : buffered;
+  } catch {
+    return ETH_TRANSFER_FALLBACK_GAS_LIMIT;
+  }
+}
 
 export function computeSweepableEth(
   ethBalanceWei: bigint,
@@ -88,6 +119,7 @@ export interface PositionSnapshot {
   compromisedNonce: number;
   collaterals: CollateralItem[];
   debts: DebtItem[];
+  gasFundingGasLimit?: bigint;
   gasFundingWei: bigint;
   sponsorGasWei: bigint;
   totalSponsorEthNeededWei: bigint;
@@ -250,13 +282,18 @@ export function buildRescueTransactions(snapshot: PositionSnapshot): RescueTxSpe
     return txs;
   }
 
+  const gasFundingGasLimit =
+    snapshot.gasFundingGasLimit && snapshot.gasFundingGasLimit > 0n
+      ? snapshot.gasFundingGasLimit
+      : ETH_TRANSFER_FALLBACK_GAS_LIMIT;
+
   txs.push({
     signer: 'sponsor',
     label: `Send exact gas ETH (${formatUnits(snapshot.gasFundingWei, 18)} ETH) for withdrawal`,
     to: snapshot.compromised,
     data: '0x',
     value: snapshot.gasFundingWei,
-    gas: ETH_TRANSFER_GAS_LIMIT,
+    gas: gasFundingGasLimit,
   });
 
   for (const col of withdrawable) {
@@ -390,8 +427,12 @@ export async function inspectPosition(params: {
 
   const withdrawableCount = collaterals.filter((c) => c.avail > 0n).length;
   const gasFundingWei = computeGasFundingWei(withdrawableCount, maxFeePerGas);
+  const gasFundingGasLimit =
+    withdrawableCount > 0
+      ? await estimateEthTransferGasLimit(client, params.sponsor, params.compromised, 1n)
+      : 0n;
 
-  let sponsorGasUnits = withdrawableCount > 0 ? ETH_TRANSFER_GAS_LIMIT : 0n;
+  let sponsorGasUnits = withdrawableCount > 0 ? gasFundingGasLimit : 0n;
   for (const d of debts) {
     if (d.fullDebt <= 0n) continue;
     if (d.sponsorAllowance < d.repayBufferAmount) sponsorGasUnits += APPROVE_GAS_LIMIT;
@@ -412,6 +453,7 @@ export async function inspectPosition(params: {
     compromisedNonce,
     collaterals,
     debts,
+    gasFundingGasLimit,
     gasFundingWei,
     sponsorGasWei,
     totalSponsorEthNeededWei: gasFundingWei + sponsorGasWei,
@@ -659,14 +701,21 @@ export async function sweepSponsorLeftovers(params: {
     const hash = await client.sendRawTransaction({ serializedTransaction: signed });
     txHashes.push(hash);
     log(`Sent ${symbol} return tx: ${hash}`);
-    await client.waitForTransactionReceipt({ hash });
+    const tokenReceipt = await client.waitForTransactionReceipt({ hash });
+    if (tokenReceipt.status !== 'success') {
+      throw new Error(`${symbol} return transaction reverted (tx: ${hash}).`);
+    }
   }
 
   // 2. Return any leftover ETH after token transfers settle
   const ethBal = await client.getBalance({ address: account.address });
   const latestBlock = await client.getBlock({ blockTag: 'latest' });
   const ethMaxFee = (latestBlock.baseFeePerGas ?? baseFee) * 2n + maxPriorityFeePerGas;
-  const sweepWei = computeSweepableEth(ethBal, ethMaxFee, ETH_TRANSFER_GAS_LIMIT);
+  const ethTransferGasLimit =
+    ethBal > 0n
+      ? await estimateEthTransferGasLimit(client, account.address, params.recipient, 1n)
+      : ETH_TRANSFER_GAS_LIMIT;
+  const sweepWei = computeSweepableEth(ethBal, ethMaxFee, ethTransferGasLimit);
   if (sweepWei > 0n) {
     log(`Returning ${formatUnits(sweepWei, 18).slice(0, 8)} ETH to ${params.recipient}...`);
     const signed = await account.signTransaction({
@@ -676,14 +725,17 @@ export async function sweepSponsorLeftovers(params: {
       to: params.recipient,
       data: '0x',
       value: sweepWei,
-      gas: ETH_TRANSFER_GAS_LIMIT,
+      gas: ethTransferGasLimit,
       maxFeePerGas: ethMaxFee,
       maxPriorityFeePerGas,
     });
     const hash = await client.sendRawTransaction({ serializedTransaction: signed });
     txHashes.push(hash);
     log(`Sent ETH return tx: ${hash}`);
-    await client.waitForTransactionReceipt({ hash });
+    const ethReceipt = await client.waitForTransactionReceipt({ hash });
+    if (ethReceipt.status !== 'success') {
+      throw new Error(`ETH return transaction reverted (tx: ${hash}).`);
+    }
   } else {
     log('No leftover ETH above gas cost to return.');
   }
